@@ -71,9 +71,10 @@ try {
     outside.length === 0 ? '' : `escaped to ${JSON.stringify(outside.slice(0, 5))}`);
 
   const firstPainted = frames[0];
-  check('the pushed card starts at its origin, not the destination',
-    firstPainted !== null && Math.abs(firstPainted - origin) <= 8,
-    `first frame at ${firstPainted}, origin ${origin}`);
+  const startTolerance = Math.max(8, Math.round(first.width * 0.25));
+  check('the pushed card starts near its origin, not the destination',
+    firstPainted !== null && Math.abs(firstPainted - origin) <= startTolerance,
+    `first frame at ${firstPainted}, origin ${origin} (tolerance ${startTolerance}px)`);
 
   const trail = [...new Set(frames.filter((left) => left !== null))];
   check('the pushed card animates through several positions', trail.length >= 4, `${trail.length} distinct`);

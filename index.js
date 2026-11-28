@@ -15,8 +15,11 @@
  * installed for the process and each instance becomes its current handler.
  */
 import { UsageCollector } from './lib/collector.mjs';
+import { loadCommitCache } from './lib/gitcommits.mjs';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createSessionStore, loadReportCache, resolveStoreRoot, saveReportCache, storeFingerprint } from './lib/cache.mjs';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { markSeeded, needsSeed, openLedger } from './lib/ledger.mjs';
 import { rebuildLedger, syncLedger } from './lib/sync.mjs';
@@ -449,6 +452,56 @@ export function apply(ctx) {
    * browser still waited behind a 5 MB cache decompress that the rebuild
    * triggered. A short timer lets the paint happen first.
    */
+  /**
+   * Build the commit series out of process.
+   *
+   * The scan decodes a few hundred megabytes of session logs and takes about a
+   * minute. Running it here would block the event loop that serves every other
+   * request — opening a session, painting the panel — so the app would appear to
+   * hang. A detached child does the work and writes the cache; this process only
+   * ever reads that file.
+   *
+   * One build at a time: a second request while one is running is simply told
+   * "pending", not queued.
+   */
+  let commitBuild = null;
+  let commitBuildAt = 0;
+  const startCommitBuild = (storeRoot) => {
+    if (commitBuild !== null) return;
+    // One attempt a minute: a child that dies immediately must not be retried on
+    // every poll of the panel.
+    if (Date.now() - commitBuildAt < 60_000) return;
+    commitBuildAt = Date.now();
+    try {
+      const cli = join(fileURLToPath(new URL('.', import.meta.url)), 'lib', 'commits-cli.mjs');
+      let stderr = 'ignore';
+      try {
+        mkdirSync(join(storeRoot, '.token-bi-cache'), { recursive: true });
+        stderr = openSync(join(storeRoot, '.token-bi-cache', 'commits.log'), 'a');
+      } catch {
+        // Without a log file the build still runs; only the diagnosis is lost.
+      }
+      const child = spawn(process.execPath, [cli, storeRoot], {
+        // The host is the Electron binary. This flag turns it back into a plain
+        // Node runtime for the child; the shell clears it for its own use, so it
+        // has to be set explicitly here. Without it the child starts a second
+        // application and exits in a few hundred milliseconds, silently.
+        env: { ...process.env, ...(process.versions.electron === undefined ? {} : { ELECTRON_RUN_AS_NODE: '1' }) },
+        detached: true,
+        stdio: ['ignore', 'ignore', stderr],
+        windowsHide: true,
+      });
+      commitBuild = child;
+      const done = () => { commitBuild = null; };
+      child.on('exit', done);
+      child.on('error', done);
+      if (typeof child.unref === 'function') child.unref();
+    } catch {
+      // No child process available: the card simply stays empty.
+      commitBuild = null;
+    }
+  };
+
   const scheduleWarm = (build) => {
     if (warming !== undefined || building !== undefined) return;
     const timer = setTimeout(() => {
@@ -539,6 +592,31 @@ export function apply(ctx) {
       }
       if (path === `${ROUTE}/days`) {
         sendJson(res, 200, await readDaily(offsetMinutes));
+        return;
+      }
+      // Commit volume is assembled from the local git repositories and the
+      // session logs, not from the ledger, so it gets its own route rather than
+      // riding along inside the report.
+      if (path === `${ROUTE}/commits`) {
+        const storeRoot = resolveStoreRoot(ctx);
+        if (storeRoot === undefined) {
+          sendJson(res, 200, { days: [], totals: { aiCommits: 0, humanCommits: 0, aiAdded: 0, humanAdded: 0, aiRemoved: 0, humanRemoved: 0 }, repos: [], pending: true });
+          return;
+        }
+        const warm = loadCommitCache(storeRoot);
+        const wantsRefresh = url.searchParams.get('refresh') === '1';
+        if (warm !== null) {
+          // Answer with what exists either way; a refresh only starts the rebuild
+          // behind the response. Returning an empty series here used to make an
+          // explicit refresh show *less* than doing nothing.
+          if (wantsRefresh) startCommitBuild(storeRoot);
+          sendJson(res, 200, { ...warm, cached: true, refreshing: wantsRefresh });
+          return;
+        }
+        // Nothing usable on disk yet. Answer immediately and start the scan in a
+        // child process: this handler must never do the decoding itself.
+        startCommitBuild(storeRoot);
+        sendJson(res, 200, { days: [], totals: { aiCommits: 0, humanCommits: 0, aiAdded: 0, humanAdded: 0, aiRemoved: 0, humanRemoved: 0 }, repos: [], pending: true });
         return;
       }
       if (path === `${ROUTE}/layout`) {
