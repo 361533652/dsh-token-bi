@@ -1377,7 +1377,7 @@ if (distinctExpect.length > 1 && listedModels.length !== distinctExpect.length) 
 // state, not frozen when the timer fired.
 const arrowOf = (text) => {
   const line = text.split('\n').find((entry) => entry.startsWith('\u25b8 '));
-  return line === undefined ? null : line.slice(2).split(' ')[0];
+  return line === undefined ? null : line.slice(2).trim();
 };
 // Find two different model slices in the open column.
 const openSlices = collectAll(dwellColumn.children ?? []).filter(

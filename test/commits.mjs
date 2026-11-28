@@ -15,6 +15,18 @@ const check = (label, ok, detail) => {
   check('the fixture really is multi-frame', stacked.length > single);
   const decoded = decodeFrames(stacked);
   check('decodeFrames yields every frame', decoded.includes('"type":"session"') && decoded.includes('git commit'), `${decoded.length} chars`);
+
+  // A frame cut short by a concurrent append must not take the earlier frames
+  // with it, and must not throw.
+  const truncated = Buffer.concat([stacked, zstdCompressSync(Buffer.from('{"x":"y"}')).subarray(0, 12)]);
+  let survived = '';
+  try {
+    survived = decodeFrames(truncated);
+  } catch (error) {
+    check('a truncated trailing frame does not throw', false, String(error.message));
+  }
+  check('a truncated trailing frame still yields the earlier ones',
+    survived.includes('"type":"session"') && survived.includes('git commit'), `${survived.length} chars`);
 }
 
 // 2. Against the real store: the series must be internally consistent.
