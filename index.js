@@ -17,6 +17,7 @@
 import { UsageCollector } from './lib/collector.mjs';
 import { loadCommitCache } from './lib/gitcommits.mjs';
 import { SOURCE_LABEL as ANTIGRAVITY_LABEL, readAntigravityCached } from './lib/antigravity.mjs';
+import { mergeAgentIntoReport } from './lib/merge-sources.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createSessionStore, loadReportCache, resolveStoreRoot, saveReportCache, storeFingerprint } from './lib/cache.mjs';
@@ -503,6 +504,18 @@ export function apply(ctx) {
     }
   };
 
+  /**
+   * 反重力的可用性是「有没有装」，不是「有没有报错」：任何异常都退化成不可用，
+   * 让看板少一个来源继续工作。
+   */
+  const safeAgent = () => {
+    try {
+      return readAntigravityCached();
+    } catch {
+      return { available: false };
+    }
+  };
+
   const scheduleWarm = (build) => {
     if (warming !== undefined || building !== undefined) return;
     const timer = setTimeout(() => {
@@ -588,11 +601,14 @@ export function apply(ctx) {
     const rangeDays = parseRange(url.searchParams.get('days'));
     try {
       if (path === `${ROUTE}/report`) {
-        sendJson(res, 200, await readReport(offsetMinutes, rangeDays));
+        const base = await readReport(offsetMinutes, rangeDays);
+        sendJson(res, 200, mergeAgentIntoReport(base, safeAgent(), ANTIGRAVITY_LABEL));
         return;
       }
       if (path === `${ROUTE}/days`) {
-        sendJson(res, 200, await readDaily(offsetMinutes));
+        const daily = await readDaily(offsetMinutes);
+        const merged = mergeAgentIntoReport({ ...daily, sessions: [], models: [], cwds: [], cells: daily.days ?? [] }, safeAgent(), ANTIGRAVITY_LABEL);
+        sendJson(res, 200, { ...daily, days: merged.days });
         return;
       }
       // Commit volume is assembled from the local git repositories and the
