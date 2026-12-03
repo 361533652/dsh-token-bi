@@ -16,6 +16,8 @@
  */
 import { UsageCollector } from './lib/collector.mjs';
 import { loadCommitCache } from './lib/gitcommits.mjs';
+import { SOURCE_LABEL as ANTIGRAVITY_LABEL, readAntigravityCached } from './lib/antigravity.mjs';
+import { mergeAgentIntoReport } from './lib/merge-sources.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createSessionStore, loadReportCache, resolveStoreRoot, saveReportCache, storeFingerprint } from './lib/cache.mjs';
@@ -502,6 +504,18 @@ export function apply(ctx) {
     }
   };
 
+  /**
+   * 反重力的可用性是「有没有装」，不是「有没有报错」：任何异常都退化成不可用，
+   * 让看板少一个来源继续工作。
+   */
+  const safeAgent = () => {
+    try {
+      return readAntigravityCached();
+    } catch {
+      return { available: false };
+    }
+  };
+
   const scheduleWarm = (build) => {
     if (warming !== undefined || building !== undefined) return;
     const timer = setTimeout(() => {
@@ -587,11 +601,14 @@ export function apply(ctx) {
     const rangeDays = parseRange(url.searchParams.get('days'));
     try {
       if (path === `${ROUTE}/report`) {
-        sendJson(res, 200, await readReport(offsetMinutes, rangeDays));
+        const base = await readReport(offsetMinutes, rangeDays);
+        sendJson(res, 200, mergeAgentIntoReport(base, safeAgent(), ANTIGRAVITY_LABEL));
         return;
       }
       if (path === `${ROUTE}/days`) {
-        sendJson(res, 200, await readDaily(offsetMinutes));
+        const daily = await readDaily(offsetMinutes);
+        const merged = mergeAgentIntoReport({ ...daily, sessions: [], models: [], cwds: [], cells: daily.days ?? [] }, safeAgent(), ANTIGRAVITY_LABEL);
+        sendJson(res, 200, { ...daily, days: merged.days });
         return;
       }
       // Commit volume is assembled from the local git repositories and the
@@ -619,6 +636,23 @@ export function apply(ctx) {
         sendJson(res, 200, { days: [], totals: { aiCommits: 0, humanCommits: 0, aiAdded: 0, humanAdded: 0, aiRemoved: 0, humanRemoved: 0 }, repos: [], pending: true });
         return;
       }
+      if (path === `${ROUTE}/antigravity`) {
+        try {
+          sendJson(res, 200, { ...readAntigravityCached(), label: ANTIGRAVITY_LABEL });
+        } catch (error) {
+          // 数据源坏了也不能拖垮看板：报不可用即可。
+          sendJson(res, 200, {
+            available: false,
+            source: 'antigravity',
+            label: ANTIGRAVITY_LABEL,
+            error: error instanceof Error ? error.message : String(error),
+            conversations: [], days: [], models: [], projects: [],
+            totals: { input: 0, cacheRead: 0, output: 0, total: 0, steps: 0, billableSteps: 0 },
+          });
+        }
+        return;
+      }
+
       if (path === `${ROUTE}/layout`) {
         if (req.method === 'POST' || req.method === 'PUT') {
           const body = await readJsonBody(req);
